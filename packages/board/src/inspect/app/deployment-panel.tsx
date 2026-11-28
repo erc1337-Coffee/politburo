@@ -1,6 +1,7 @@
 // The deployment tab of the channel settings: none, local listeners, or Railway; and the
 // deployment status line of the channel view. Requests go through the board server to the
 // orchestrator, which reaches the listener supervisor and Railway.
+import { Pencil, Trash2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import type { ChannelListener, ChannelLocalDeployment, ChannelSettings } from '../../contract/channel-settings.ts'
 import * as board from './board.ts'
@@ -153,7 +154,7 @@ function LocalPanel(props: { channel: string; settings: ChannelSettings; local: 
         <span>listeners</span>
         <span className="deploy-actions">
           <button type="button" className="act" aria-pressed={showDockerfile} onClick={() => setShowDockerfile((now) => !now)}>Dockerfile</button>
-          <button type="button" className="act primary" disabled={editing !== null} onClick={() => setEditing('new')}>add</button>
+          {editing === null && <button type="button" className="act primary" onClick={() => setEditing('new')}>add</button>}
         </span>
       </div>
       {error && <p className="deploy-error" role="alert">{error}</p>}
@@ -177,14 +178,14 @@ function LocalPanel(props: { channel: string; settings: ChannelSettings; local: 
             <EndpointList endpoints={status?.endpoints ?? []} />
             {status?.error && <span className="deploy-meta">{status.error}</span>}
             <div className="deploy-actions">
-              {(['start', 'stop', 'reload'] as const).map((action) => (
-                <button key={action} type="button" className={`act${action === 'reload' ? ' primary' : ''}`} disabled={busy !== null} title={action === 'reload' ? 'rebuild and restart' : undefined}
+              {(container?.running ? ['stop', 'reload'] as const : container?.exists ? ['start', 'reload'] as const : ['reload'] as const).map((action) => (
+                <button key={action} type="button" className="act" disabled={busy !== null} title={action === 'reload' ? 'rebuild from the latest commit and restart' : undefined}
                   onClick={() => void act(listener.id, action)}>{busy === `${listener.id}:${action}` ? `${action}…` : action}</button>
               ))}
               <button type="button" className="act" aria-pressed={logs?.id === listener.id} onClick={() => setLogs((now) => (now?.id === listener.id ? null : { id: listener.id, lines: null }))}>logs</button>
               <span className="spacer" />
-              <button type="button" className="act" disabled={busy !== null || editing !== null} onClick={() => setEditing(listener)}>edit</button>
-              <button type="button" className="act" disabled={busy !== null} title="stops it" onClick={() => void remove(listener)}>remove</button>
+              <button type="button" className="tool" aria-label="edit" title="edit" disabled={busy !== null || editing !== null} onClick={() => setEditing(listener)}><Pencil size={13} strokeWidth={1.75} /></button>
+              <button type="button" className="tool" aria-label="remove" title="stop and remove" disabled={busy !== null} onClick={() => void remove(listener)}><Trash2 size={13} strokeWidth={1.75} /></button>
             </div>
             {logs?.id === listener.id && <pre className="deploy-log">{logs.lines === null ? 'loading…' : logs.lines.length === 0 ? 'no lines' : logs.lines.join('\n')}</pre>}
             {editing !== 'new' && editing?.id === listener.id && form(listener)}

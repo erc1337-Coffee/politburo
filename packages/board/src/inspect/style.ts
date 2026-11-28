@@ -616,6 +616,7 @@ button.file:hover { background: var(--shade-hover); color: var(--bright); }
 .deploy-actions, .railway-actions, .railway-row, .railway-footer, .railway-create { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 :is(.deploy-actions, .railway-actions, .railway-footer, .railway-row, .railway-create) .act { height: 24px; padding: 0 10px; font-size: 11.5px; }
 .deploy-actions .spacer { flex: 1; }
+.deploy-actions .tool { width: 24px; height: 24px; padding: 0; display: inline-grid; place-items: center; }
 .deploy-empty { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 22px; border: 1px dashed var(--hairline); border-radius: 6px; color: var(--faint); font-size: 12px; }
 .deploy-error { margin: 0; color: #e5534b; font-size: 11.5px; }
 .deploy-form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px 12px; padding: 12px; border: 1px solid var(--hairline); border-radius: 6px; background: var(--panel); }
