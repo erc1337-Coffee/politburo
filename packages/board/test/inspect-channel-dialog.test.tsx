@@ -72,5 +72,5 @@ it('shows the deployment choice of a channel that was never configured', async (
   flushSync(() => tab.click())
   await new Promise((resolve) => setTimeout(resolve, 20))
   expect(document.querySelector('.deployment-kinds')).not.toBeNull()
-  expect(document.querySelector<HTMLInputElement>('.deployment-kinds input')!.checked).toBe(true)
+  expect(document.querySelector('.deployment-kinds [aria-checked="true"]')!.textContent).toBe('none')
 })
