@@ -55,14 +55,12 @@ export function DeploymentPanel(props: { channel: string; settings: ChannelSetti
   }
   return (
     <div className="deployment">
-      <div className="deployment-kinds" role="radiogroup" aria-label="deployment">
+      <div className="segmented deployment-kinds" role="radiogroup" aria-label="deployment">
         {(['none', 'local', 'railway'] as const).map((name) => (
-          <label key={name} className={`deployment-kind${kind === name ? ' on' : ''}`}>
-            <input type="radio" name="deployment-kind" checked={kind === name} onChange={() => void choose(name)} /> {name}
-          </label>
+          <button key={name} type="button" role="radio" aria-checked={kind === name} onClick={() => void choose(name)}>{name}</button>
         ))}
       </div>
-      {error && <p className="error" role="alert">{error}</p>}
+      {error && <p className="deploy-error" role="alert">{error}</p>}
       {kind === 'railway' && <RailwayPanel channel={props.channel} settings={props.settings} />}
       {kind === 'local' && (props.settings.local
         ? <LocalPanel channel={props.channel} settings={props.settings} local={props.settings.local} save={save} />
@@ -86,8 +84,9 @@ function TurnOnLocal({ settings, save }: { settings: ChannelSettings; save: (nex
     }
   }
   return (
-    <div className="field">
-      {error && <p className="error" role="alert">{error}</p>}
+    <div className="deploy-empty">
+      <span>local listeners are off</span>
+      {error && <p className="deploy-error" role="alert">{error}</p>}
       <button type="button" className="send" disabled={busy} onClick={() => void turnOn()}>{busy ? 'turning on…' : 'turn on'}</button>
     </div>
   )
@@ -144,54 +143,54 @@ function LocalPanel(props: { channel: string; settings: ChannelSettings; local: 
     return refused
   }
   const byId = new Map((statuses ?? []).map((status) => [status.id, status]))
+  const form = (listener: ChannelListener | null) => (
+    <ListenerForm channel={channel} addresses={addresses} listener={listener} others={local.listeners.filter((entry) => entry.id !== listener?.id)}
+      save={(next) => saveListener(next, listener)} cancel={() => setEditing(null)} />
+  )
   return (
-    <div className="deployment-local">
-      {error && <p className="error" role="alert">{error}</p>}
-      {local.listeners.length === 0 && <span className="hint">no listeners yet</span>}
-      <ul className="railway-list">
-        {local.listeners.map((listener) => {
-          const status = byId.get(listener.id)
-          const container = status?.container
-          return (
-            <li key={listener.id} className="railway-service">
-              <div className="railway-service-head">
-                <b>{listener.name}</b>
-                <span className="hint">{listener.subpath || '.'} · port {listener.port}{listener.containerPort !== listener.port ? ` → ${listener.containerPort}` : ''}</span>
-                <span className={`railway-status ${container?.running ? 'success' : container?.exists ? 'stopped' : 'none'}`}>
-                  {container ? (container.exists ? container.state ?? 'unknown' : 'not built') : status?.error ? 'unknown' : '…'}
-                </span>
-                {status?.last_build && <span className="hint">{status.last_build.branch} {status.last_build.commit.slice(0, 7)}</span>}
-              </div>
-              <EndpointList endpoints={status?.endpoints ?? []} />
-              {status?.error && <span className="hint">{status.error}</span>}
-              <div className="railway-actions">
-                {(['start', 'stop', 'reload'] as const).map((action) => (
-                  <button key={action} type="button" className="act" disabled={busy !== null} title={action === 'reload' ? 'rebuild and restart' : undefined}
-                    onClick={() => void act(listener.id, action)}>{busy === `${listener.id}:${action}` ? `${action}…` : action}</button>
-                ))}
-                <button type="button" className="act" aria-pressed={logs?.id === listener.id} onClick={() => setLogs((now) => (now?.id === listener.id ? null : { id: listener.id, lines: null }))}>logs</button>
-                <button type="button" className="act" disabled={busy !== null} onClick={() => setEditing(listener)}>edit</button>
-                <button type="button" className="act" disabled={busy !== null} title="stops it"
-                  onClick={() => void remove(listener)}>remove</button>
-              </div>
-              {logs?.id === listener.id && <pre className="railway-log">{logs.lines === null ? 'loading…' : logs.lines.length === 0 ? 'no lines' : logs.lines.join('\n')}</pre>}
-              {editing !== 'new' && editing?.id === listener.id && (
-                <ListenerForm channel={channel} addresses={addresses} listener={listener} others={local.listeners.filter((entry) => entry.id !== listener.id)}
-                  save={(next) => saveListener(next, listener)} cancel={() => setEditing(null)} />
-              )}
-            </li>
-          )
-        })}
-      </ul>
-      {editing === 'new'
-        ? <ListenerForm channel={channel} addresses={addresses} listener={null} others={local.listeners} save={(next) => saveListener(next, null)} cancel={() => setEditing(null)} />
-        : <div className="railway-footer"><button type="button" className="act" onClick={() => setEditing('new')}>add listener</button>
-          <button type="button" className="act" aria-pressed={showDockerfile} onClick={() => setShowDockerfile((now) => !now)}>Dockerfile</button></div>}
-      {showDockerfile && (
-        <>
-          <pre className="railway-log dockerfile-view" title="read only">{local.dockerfile}</pre>
-        </>
-      )}
+    <div className="deploy-section">
+      <div className="deploy-section-head">
+        <span>listeners</span>
+        <span className="deploy-actions">
+          <button type="button" className="act" aria-pressed={showDockerfile} onClick={() => setShowDockerfile((now) => !now)}>Dockerfile</button>
+          <button type="button" className="act primary" disabled={editing !== null} onClick={() => setEditing('new')}>add</button>
+        </span>
+      </div>
+      {error && <p className="deploy-error" role="alert">{error}</p>}
+      {showDockerfile && <pre className="deploy-log dockerfile-view" title="read only">{local.dockerfile}</pre>}
+      {editing === 'new' && form(null)}
+      {local.listeners.length === 0 && editing !== 'new' && <div className="deploy-empty"><span>no listeners</span></div>}
+      {local.listeners.map((listener) => {
+        const status = byId.get(listener.id)
+        const container = status?.container
+        const state = container ? (container.exists ? container.state ?? 'unknown' : 'not built') : status?.error ? 'unknown' : '…'
+        return (
+          <article key={listener.id} className="deploy-card">
+            <header className="deploy-card-head">
+              <b>{listener.name}</b>
+              <span className={`state-pill${container?.running ? ' ok' : container?.state === 'exited' ? ' bad' : ''}`}>{state}</span>
+              <span className="deploy-meta">
+                {listener.subpath || '/'} · {listener.port}{listener.containerPort !== listener.port ? ` → ${listener.containerPort}` : ''}
+                {status?.last_build ? ` · ${status.last_build.branch} ${status.last_build.commit.slice(0, 7)}` : ''}
+              </span>
+            </header>
+            <EndpointList endpoints={status?.endpoints ?? []} />
+            {status?.error && <span className="deploy-meta">{status.error}</span>}
+            <div className="deploy-actions">
+              {(['start', 'stop', 'reload'] as const).map((action) => (
+                <button key={action} type="button" className={`act${action === 'reload' ? ' primary' : ''}`} disabled={busy !== null} title={action === 'reload' ? 'rebuild and restart' : undefined}
+                  onClick={() => void act(listener.id, action)}>{busy === `${listener.id}:${action}` ? `${action}…` : action}</button>
+              ))}
+              <button type="button" className="act" aria-pressed={logs?.id === listener.id} onClick={() => setLogs((now) => (now?.id === listener.id ? null : { id: listener.id, lines: null }))}>logs</button>
+              <span className="spacer" />
+              <button type="button" className="act" disabled={busy !== null || editing !== null} onClick={() => setEditing(listener)}>edit</button>
+              <button type="button" className="act" disabled={busy !== null} title="stops it" onClick={() => void remove(listener)}>remove</button>
+            </div>
+            {logs?.id === listener.id && <pre className="deploy-log">{logs.lines === null ? 'loading…' : logs.lines.length === 0 ? 'no lines' : logs.lines.join('\n')}</pre>}
+            {editing !== 'new' && editing?.id === listener.id && form(listener)}
+          </article>
+        )
+      })}
     </div>
   )
 }
@@ -222,36 +221,38 @@ function ListenerForm(props: {
     if (refused) setError(refused)
   }
   return (
-    <div className="railway-settings field listener-form">
-      <label className="railway-setting"><span className="field-name">name</span>
-        <input type="text" value={name} disabled={props.listener !== null} onChange={(event) => setName(event.target.value)} spellCheck={false} /></label>
-      <label className="railway-setting"><span className="field-name">subpath</span>
+    <form className="deploy-form" onSubmit={(event) => { event.preventDefault(); void submit() }}>
+      <label className="deploy-field"><span>name</span>
+        <input type="text" value={name} disabled={props.listener !== null} autoFocus={props.listener === null} onChange={(event) => setName(event.target.value)} spellCheck={false} /></label>
+      <label className="deploy-field"><span>subpath</span>
         <input type="text" value={subpath} placeholder="/" onChange={(event) => setSubpath(event.target.value)} spellCheck={false} /></label>
-      <label className="railway-setting"><span className="field-name">port</span>
+      <label className="deploy-field"><span>port</span>
         <input type="text" inputMode="numeric" value={port} onChange={(event) => setPort(event.target.value)} /></label>
-      <label className="railway-setting"><span className="field-name">container port</span>
-        <input type="text" inputMode="numeric" value={containerPort} placeholder="= port" onChange={(event) => setContainerPort(event.target.value)} /></label>
-      <fieldset className="railway-setting"><span className="field-name">interfaces</span>
-        <span className="railway-row">
-          {props.addresses === null ? <span className="hint">loading…</span> : Object.entries(props.addresses).map(([interfaceName, address]) => (
-            <label key={interfaceName}><input type="checkbox" checked={interfaces.has(interfaceName)}
-              onChange={() => setInterfaces((now) => { const next = new Set(now); next.has(interfaceName) ? next.delete(interfaceName) : next.add(interfaceName); return next })} /> {interfaceName} {address}</label>
+      <label className="deploy-field"><span>container port</span>
+        <input type="text" inputMode="numeric" value={containerPort} placeholder={port || 'port'} onChange={(event) => setContainerPort(event.target.value)} /></label>
+      <div className="deploy-field wide"><span>interfaces</span>
+        <div className="toggle-list">
+          {props.addresses === null ? <span className="deploy-meta">loading…</span> : Object.entries(props.addresses).map(([interfaceName, address]) => (
+            <button key={interfaceName} type="button" role="switch" aria-checked={interfaces.has(interfaceName)} className="toggle-row"
+              onClick={() => setInterfaces((now) => { const next = new Set(now); next.has(interfaceName) ? next.delete(interfaceName) : next.add(interfaceName); return next })}>
+              <span className="switch" aria-hidden="true"><i /></span>{interfaceName}<span className="deploy-meta">{address}</span>
+            </button>
           ))}
-        </span>
-      </fieldset>
-      {error && <p className="error" role="alert">{error}</p>}
-      <div className="railway-row">
-        <button type="button" className="send" onClick={() => void submit()}>{props.listener ? 'save' : 'add'}</button>
-        <button type="button" className="act" onClick={props.cancel}>cancel</button>
+        </div>
       </div>
-    </div>
+      {error && <p className="deploy-error wide" role="alert">{error}</p>}
+      <div className="deploy-form-actions">
+        <button type="button" className="act" onClick={props.cancel}>cancel</button>
+        <button type="submit" className="send">{props.listener ? 'save' : 'add'}</button>
+      </div>
+    </form>
   )
 }
 
 function EndpointList({ endpoints }: { endpoints: Endpoint[] }) {
   if (endpoints.length === 0) return null
   return (
-    <div className="railway-row endpoint-list">
+    <div className="endpoint-list">
       {endpoints.map((endpoint) => (
         <span key={`${endpoint.address}:${endpoint.port}`} className={`endpoint ${endpoint.open ? 'open' : 'closed'}`}
           title={`${endpoint.interface}; checked ${elapsed(endpoint.checked_at)} ago`}>
