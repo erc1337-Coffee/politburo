@@ -19,7 +19,7 @@ import type { UsageLedger } from './usage-ledger.ts'
 import { errorCode, type OperationsEventBody, type OperationsMonitor, type OperationsSnapshot, type WakeSource } from './operations.ts'
 import { repositoryName, type GitHubClient, type PullRequest, type PullRequestStatus } from './github.ts'
 import { applicableActions, type ThreadAction, type ThreadAnswer, type ThreadAssistant, type ThreadFacts } from './thread-assistant.ts'
-import { ATTENTION_LABEL, type RailwayAction, type RailwayOperations } from './railway-operations.ts'
+import { ATTENTION_LABEL, type RailwayOperations } from './railway-operations.ts'
 import type { ListenerAction, ListenerOperations } from './listener-operations.ts'
 import { launch, launchKey, recover, type Binding, type Journal, type Provider } from './launch.ts'
 import { workerPrompt } from './launcher.ts'
@@ -440,19 +440,11 @@ export class Orchestrator {
     } catch {
       return null
     }
-    const services = await Promise.all(settings.railway.services.map(async (service) => {
-      try {
-        const status = await operations.status(channel, service.id)
-        const logs = status.latest ? await operations.logs(channel, service.id, 'deploy', 20).catch(() => ({ lines: [] })) : { lines: [] }
-        return {
-          name: service.name, status: status.latest?.status ?? null, deployed_at: status.latest?.createdAt ?? null, stopped: status.active.length === 0,
-          domains: status.domains, log_tail: logs.lines.map((line) => workerText(line.message, 300)),
-        }
-      } catch (error) {
-        return { name: service.name, status: `unknown (${(error as Error).message.slice(0, 120)})`, deployed_at: null, stopped: false, domains: [], log_tail: [] }
-      }
-    }))
-    return { project: settings.railway.projectName, services }
+    const railway = settings.railway
+    return {
+      project: railway.projectName, project_id: railway.projectId, environment_id: railway.environmentId,
+      services: railway.services.map((service) => ({ name: service.name, id: service.id })),
+    }
   }
 
   /** Does what the orchestrator model chose, then posts its reply in the thread with the outcome of each action. */
@@ -520,17 +512,6 @@ export class Orchestrator {
       } catch (error) {
         this.#d.log({ event: 'thread_action_failed', channel, action: action.name, message: (error as Error).message })
         return `${action.name.replace('_', ' ')} failed: ${(error as Error).message.slice(0, 600)}`
-      }
-    }
-    if (action.name.startsWith('railway_')) {
-      const operations = this.#d.railway
-      if (!operations) return 'Railway is not set up for the orchestrator.'
-      try {
-        const service = await operations.serviceNamed(channel, action.service!)
-        return `Railway: ${await operations.act(channel, service.id, action.name.slice('railway_'.length) as RailwayAction, by)}.`
-      } catch (error) {
-        this.#d.log({ event: 'thread_action_failed', channel, action: action.name, message: (error as Error).message })
-        return `${action.name.replace('_', ' ')} failed: ${(error as Error).message.slice(0, 300)}`
       }
     }
     const taskId = taskIdOrNull!
