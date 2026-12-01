@@ -803,6 +803,11 @@ details.turn-action { display: block; }
 .turn-dots i:nth-child(3) { animation-delay: .4s; }
 .decision-mark { display: inline-flex; align-items: center; padding: 0 5px; border: 1px solid var(--accent); border-radius: 3px; color: var(--accent); font-size: 10.5px; font-weight: 600; letter-spacing: .04em; line-height: 16px; white-space: nowrap; }
 .decision-mark.review { border-color: var(--warning); color: var(--warning); }
+.decision-mark.plan { border-color: var(--dim); color: var(--dim); }
+.plan-bar { margin: 8px 0 4px; }
+.plan-execute { height: 28px; padding: 0 12px; border: 1px solid var(--accent); border-radius: 5px; background: var(--selected); color: var(--bright); font-size: 12.5px; font-weight: 600; cursor: pointer; }
+.plan-execute:disabled { opacity: .6; cursor: default; }
+@media (hover: hover) { .plan-execute:not(:disabled):hover { background: var(--action); } }
 .turn-decision > summary { color: var(--accent); }
 .decision-detail { margin: 4px 0 2px; padding-left: 10px; border-left: 2px solid var(--accent); color: var(--dim); }
 .decision-detail > p { margin: 0 0 4px; white-space: pre-wrap; line-height: 1.5; }

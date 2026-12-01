@@ -18,6 +18,8 @@ import { openJournal, type Provider } from '../src/launch.ts'
 import { RelayClient } from '../src/relay-client.ts'
 import { Orchestrator } from '../src/service.ts'
 import { ThreadAssistant, type ThreadFacts } from '../src/thread-assistant.ts'
+import type { ClaudeRunner } from '../src/final-decision.ts'
+import { PLAN_COMMAND_LABEL, PLAN_DOCUMENT_LABEL, PLAN_LABEL, PLAN_OF_LABEL, Planner } from '../src/planner.ts'
 import { StateStore } from '../src/state.ts'
 import { UsageLedger } from '../src/usage-ledger.ts'
 import { OperationsMonitor } from '../src/operations.ts'
@@ -188,7 +190,7 @@ describe('orchestrator', () => {
     rmSync(directory, { recursive: true, force: true })
   })
 
-  async function setup(name: string, script: WorkerScript, overrides = '', options: { assistant?: (facts: ThreadFacts) => unknown } = {}) {
+  async function setup(name: string, script: WorkerScript, overrides = '', options: { assistant?: (facts: ThreadFacts) => unknown; planner?: ClaudeRunner } = {}) {
     const team = openBoard({ backend: local({ memory: true }) })
     await team.post('work/app', 'channel')
     await team.configureChannel('work/app', { repository: 'https://github.com/owner/repo', routes: [] })
@@ -217,6 +219,12 @@ ${overrides}
           const seen = JSON.parse(prompt) as ThreadFacts
           facts.push(seen)
           return options.assistant!(seen)
+        }),
+      } : {}),
+      ...(options.planner ? {
+        planner: new Planner({
+          claude: options.planner, directory: join(stateDirectory, 'plans'), adviser: () => null, railway: null, timeoutMs: 5_000,
+          workingCopy: async () => {},
         }),
       } : {}),
       config,
@@ -401,6 +409,41 @@ ${overrides}
     }
     throw new Error(`${what} did not happen: ${JSON.stringify(logs.slice(-6))}`)
   }
+
+  test('a plan task: no worker starts; the model plans in the thread, then executing the plan creates its tasks and completes it', async () => {
+    const calls: Array<Parameters<ClaudeRunner>[0]> = []
+    const run = await setup('plan', async () => {}, '', {
+      planner: async (input) => {
+        calls.push(input)
+        if (/execute the plan/.test(input.prompt)) {
+          return { reply: 'Two tasks.', tasks: [{ key: 'base', title: 'Set up the base', brief: 'Make the base.', needs: [] }, { key: 'api', title: 'Add the API', brief: 'Add it.', needs: ['base'] }] }
+        }
+        return { reply: `answer ${calls.length}`, plan: `# Plan ${calls.length}` }
+      },
+    })
+    const { task } = await run.team.tasks.create('work/app', { text: 'Plan a shop', labels: { [PLAN_LABEL]: 'planning' } })
+    await run.orchestrator.start()
+    try {
+      const replies = async () => (await run.team.thread(task.id)).replies
+      await until(async () => (await replies()).some((reply) => reply.text === '# Plan 1'), 'the first plan', run.logs)
+      await run.team.reply(task.id, 'use postgres')
+      await until(async () => (await replies()).some((reply) => reply.text === '# Plan 2'), 'the plan edited', run.logs)
+      assert.equal((await replies()).filter((reply) => reply.labels[PLAN_DOCUMENT_LABEL]).length, 1, 'one plan message, edited')
+      assert.equal(calls[1]!.session!.resume, true)
+      await run.team.reply(task.id, { text: 'Execute the plan.', labels: { [PLAN_COMMAND_LABEL]: 'execute' } })
+      const plan = await run.done(task.id, ['completed'])
+      assert.equal(plan.labels[PLAN_LABEL], 'executed')
+      const made = (await run.team.tasks.list({})).tasks.map((summary) => summary.message).filter((message) => message.labels[PLAN_OF_LABEL] === task.id)
+      assert.equal(made.length, 2)
+      const base = made.find((message) => message.text.startsWith('Set up the base'))!
+      const api = made.find((message) => message.text.startsWith('Add the API'))!
+      assert.deepEqual(api.task?.needs, [base.id])
+      assert.ok((await replies()).some((reply) => reply.text.includes(`#${api.id} Add the API (after #${base.id})`)))
+    } finally {
+      await run.orchestrator.stop()
+      run.state.close()
+    }
+  })
 
   test('a person asks in the thread of a published task: the orchestrator model answers and marks the PR ready', async () => {
     const run = await setup('thread_ready', async (command, send, deliver) => {

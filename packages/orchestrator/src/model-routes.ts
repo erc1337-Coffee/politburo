@@ -35,6 +35,20 @@ export function parseModelRoutes(source: string): ModelRoute[] {
   })
 }
 
+/**
+ * The Claude model of the party's adviser (`tiers.models.adviser`, as `anthropic/<model>`), or null
+ * when the party names none or one of another provider.
+ */
+export function readAdviser(path: string | null | undefined): string | null {
+  if (!path) return null
+  try {
+    const adviser = (parse(readFileSync(path, 'utf8')) as { tiers?: { models?: { adviser?: unknown } } } | null)?.tiers?.models?.adviser
+    return typeof adviser === 'string' && adviser.startsWith('anthropic/') ? adviser.slice('anthropic/'.length) : null
+  } catch {
+    return null
+  }
+}
+
 /** Reads the routes of the party file at `path`, or the default routes when there is no file. */
 export function readModelRoutes(path: string | null | undefined): ModelRoute[] {
   if (!path) return [...DEFAULT_ROUTES]

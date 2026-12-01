@@ -1,10 +1,10 @@
-import { Clock, FileText, ListTodo, Paperclip, Tag, X } from 'lucide-react'
+import { Clock, FileText, Lightbulb, ListTodo, Paperclip, Tag, X } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import { ATTACHMENT_BYTES_MAX, ATTACHMENTS_PER_MESSAGE_MAX } from '../../contract/schemas.ts'
 import type { ScheduleTiming } from '../../server/index.default.ts'
 import { toast } from './chrome.ts'
 import { profilesOf, type State } from './store.ts'
-import { actorFor, taskIds } from './task.tsx'
+import { actorFor, PLAN_LABEL, taskIds } from './task.tsx'
 import { fieldMenu, LabelEditor, Panel, Suggest, type KnownLabels } from './ui.tsx'
 import { LabelValue } from './sha.tsx'
 import { fileSize, laterFields, timingWords } from './words.ts'
@@ -75,6 +75,7 @@ export function Composer(props: {
   const [channel, setChannel] = useState(props.channel ?? '')
   const [task, setTask] = useState(props.tasks?.always ?? false)
   const [needs, setNeeds] = useState('')
+  const [plan, setPlan] = useState(false)
   // What a task waits for and who it's for: there when wanted, out of the way until then.
   const [detail, setDetail] = useState(false)
   const [later, setLater] = useState<ScheduleTiming | null>(null)
@@ -131,7 +132,7 @@ export function Composer(props: {
     props.onSend({
       text: text.trim(),
       channel: target,
-      labels: canLabel ? labels : {},
+      labels: { ...(canLabel ? labels : {}), ...(asTask && plan ? { [PLAN_LABEL]: 'planning' } : {}) },
       files,
       ...(asTask && me ? { task: { needs: taskIds(needs), for: assignee.trim() ? actorFor(me.principal, assignee) : null } } : {}),
       ...(later && !asTask ? { later } : {}),
@@ -141,6 +142,7 @@ export function Composer(props: {
     setLabels({})
     setFiles([])
     setNeeds('')
+    setPlan(false)
     setAssignee('')
     setDetail(false)
     setTask(props.tasks?.always ?? false)
@@ -332,6 +334,12 @@ export function Composer(props: {
           {asTask && (
             <button className={`tool${detail ? ' on' : ''}`} aria-pressed={detail} title="what it waits for, and who it's for" onClick={() => setDetail(!detail)}>
               <span className="tool-label">needs, for</span>
+            </button>
+          )}
+          {asTask && (
+            <button className={`tool${plan ? ' on' : ''}`} aria-pressed={plan} title="plan it with the orchestrator in the thread; no worker starts until the plan is executed" onClick={() => setPlan(!plan)}>
+              <Lightbulb size={14} />
+              <span className="tool-label">plan</span>
             </button>
           )}
           {!asTask && (

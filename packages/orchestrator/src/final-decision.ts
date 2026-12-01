@@ -86,17 +86,33 @@ export interface ClaudeAnswer { label: FinalLabel; reason: string; correction?: 
 /** A stdio MCP server the model may use, with every one of its tools. */
 export interface McpServer { command: string; args: string[] }
 
-export type ClaudeRunner = (input: { system: string; prompt: string; schema: object; mcpServers?: Record<string, McpServer> }) => Promise<unknown>
+export interface ClaudeCall {
+  system: string
+  prompt: string
+  schema: object
+  mcpServers?: Record<string, McpServer>
+  /** Every built-in tool, with no permission prompts; otherwise none. */
+  tools?: 'all'
+  /** The model the main model consults as its advisor. */
+  advisor?: string
+  /** A kept session: started with this id, or resumed. Without it, no session is kept. */
+  session?: { id: string; resume: boolean }
+  /** The working directory of the call, instead of the runner's. */
+  directory?: string
+  timeoutMs?: number
+}
+
+export type ClaudeRunner = (input: ClaudeCall) => Promise<unknown>
 
 /**
  * Runs `claude --print` with the stored claude.ai sign-in: the environment loses every API key and
- * token, so the call counts against the subscription. No built-in tools, no session kept; the MCP
- * servers of the call, if any, with all their tools. `env` is added to the environment of claude and
- * of its MCP servers.
+ * token, so the call counts against the subscription. The MCP servers of the call, if any, with all
+ * their tools. `env` is added to the environment of claude and of its MCP servers.
  */
 export function claudeRunner(options: { model: string; directory: string; timeoutMs: number; command?: string; env?: Record<string, string> }): ClaudeRunner {
-  return ({ system, prompt, schema, mcpServers }) => new Promise((resolve, reject) => {
-    mkdirSync(options.directory, { recursive: true, mode: 0o700 })
+  return ({ system, prompt, schema, mcpServers, tools, advisor, session, directory, timeoutMs }) => new Promise((resolve, reject) => {
+    const cwd = directory ?? options.directory
+    mkdirSync(cwd, { recursive: true, mode: 0o700 })
     const env = { ...process.env, ...options.env }
     for (const name of ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'RAILWAY_TOKEN']) delete env[name]
     const servers = Object.keys(mcpServers ?? {})
@@ -104,12 +120,16 @@ export function claudeRunner(options: { model: string; directory: string; timeou
       ? ['--mcp-config', JSON.stringify({ mcpServers }), '--strict-mcp-config', '--allowedTools', servers.map((name) => `mcp__${name}`).join(',')]
       : []
     const child = spawn(options.command ?? 'claude', [
-      '--print', '--model', options.model, '--tools', '', ...mcp, '--no-session-persistence', '--output-format', 'json',
-      '--system-prompt', system, '--json-schema', JSON.stringify(schema),
-    ], { cwd: options.directory, env, stdio: ['pipe', 'pipe', 'pipe'] })
+      '--print', '--model', options.model,
+      ...(tools === 'all' ? ['--permission-mode', 'bypassPermissions'] : ['--tools', '']),
+      ...(advisor ? ['--advisor', advisor] : []),
+      ...mcp,
+      ...(session ? (session.resume ? ['--resume', session.id] : ['--session-id', session.id]) : ['--no-session-persistence']),
+      '--output-format', 'json', '--system-prompt', system, '--json-schema', JSON.stringify(schema),
+    ], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] })
     let out = ''
     let err = ''
-    const timer = setTimeout(() => child.kill('SIGKILL'), options.timeoutMs)
+    const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs ?? options.timeoutMs)
     child.stdout.on('data', (chunk: Buffer) => { out += chunk.toString('utf8') })
     child.stderr.on('data', (chunk: Buffer) => { err += chunk.toString('utf8') })
     child.on('error', (error) => { clearTimeout(timer); reject(error) })
