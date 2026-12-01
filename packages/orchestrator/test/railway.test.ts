@@ -6,7 +6,8 @@ import { RailwayClient } from '../src/railway.ts'
 import { ATTENTION_LABEL, RailwayOperations } from '../src/railway-operations.ts'
 import { OperationsMonitor } from '../src/operations.ts'
 import { startOperationsServer } from '../src/operations-server.ts'
-import { applicableActions, ThreadAssistant } from '../src/thread-assistant.ts'
+import type { ClaudeRunner } from '../src/final-decision.ts'
+import { applicableActions, RAILWAY_MCP, ThreadAssistant, type ThreadFacts } from '../src/thread-assistant.ts'
 
 const PROJECT = '11111111-1111-4111-8111-111111111111'
 const ENVIRONMENT = '22222222-2222-4222-8222-222222222222'
@@ -173,12 +174,15 @@ describe('railway operations', () => {
     }
   })
 
-  test('the thread assistant offers Railway actions only in a channel with Railway services', () => {
-    const none = applicableActions({ task: null, pull_request: null, worker: null, railway: null })
-    assert.deepEqual(Object.keys(none), ['needs_attention'])
-    const some = applicableActions({ task: null, pull_request: null, worker: null, railway: { project: 'shop', services: [{ name: 'api', status: 'SUCCESS', deployed_at: null, stopped: false, domains: [], log_tail: [] }] } })
-    assert.ok(['railway_restart', 'railway_stop', 'railway_redeploy'].every((name) => name in some))
-    assert.ok(!Object.keys(some).some((name) => /delete|remove/.test(name)))
-    assert.ok(ThreadAssistant)
+  test('the thread assistant gets the Railway MCP server only in a channel with Railway services', async () => {
+    assert.deepEqual(Object.keys(applicableActions({ task: null, pull_request: null, worker: null })), ['needs_attention'])
+    const calls: Array<Parameters<ClaudeRunner>[0]> = []
+    const assistant = new ThreadAssistant(async (input) => { calls.push(input); return { reply: 'ok', actions: [] } })
+    const facts = { channel: 'shop', task: null, railway: null, local: null, actions: { needs_attention: '' } } as unknown as ThreadFacts
+    await assistant.answer(facts)
+    await assistant.answer({ ...facts, railway: { project: 'shop', project_id: PROJECT, environment_id: ENVIRONMENT, services: [{ name: 'api', id: SERVICE }] } })
+    assert.equal(calls[0]!.mcpServers, undefined)
+    assert.deepEqual(calls[1]!.mcpServers, { railway: RAILWAY_MCP })
+    assert.match(calls[1]!.prompt, new RegExp(SERVICE))
   })
 })

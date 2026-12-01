@@ -76,6 +76,13 @@ async function serve(config: OrchestratorConfig): Promise<number> {
   const orchestratorModel = config.decision.claudeModel
     ? claudeRunner({ model: config.decision.claudeModel, directory: join(config.stateDirectory, 'decision'), timeoutMs: config.decision.claudeTimeoutSeconds * 1000 })
     : null
+  // The Railway CLI reads an account or workspace token from RAILWAY_API_TOKEN; RAILWAY_TOKEN is a project token to it.
+  const threadModel = config.decision.claudeModel
+    ? claudeRunner({
+      model: config.decision.claudeModel, directory: join(config.stateDirectory, 'decision'), timeoutMs: config.decision.claudeTimeoutSeconds * 1000,
+      env: railwayToken ? { RAILWAY_API_TOKEN: railwayToken } : {},
+    })
+    : null
   const orchestrator = new Orchestrator({
     config,
     monitor,
@@ -90,7 +97,7 @@ async function serve(config: OrchestratorConfig): Promise<number> {
     routes: () => partyRoutes(config),
     provider: (prompt, directory) => cloudProvider(config.worker.launcher, prompt, directory),
     resume: (session, prompt, directory) => resumeProvider(config.worker.launcher, session, prompt, directory),
-    assistant: orchestratorModel ? new ThreadAssistant(orchestratorModel) : null,
+    assistant: threadModel ? new ThreadAssistant(threadModel) : null,
     usage: usageLedger,
     decider: new FinalDecider({
       kev: config.decision.kevUrl ? new KevClient({ url: config.decision.kevUrl, timeoutMs: config.decision.kevTimeoutSeconds * 1000 }) : null,

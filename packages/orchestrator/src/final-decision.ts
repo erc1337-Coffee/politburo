@@ -83,19 +83,28 @@ export class KevClient {
 
 export interface ClaudeAnswer { label: FinalLabel; reason: string; correction?: string; followups?: FollowupTask[] }
 
-export type ClaudeRunner = (input: { system: string; prompt: string; schema: object }) => Promise<unknown>
+/** A stdio MCP server the model may use, with every one of its tools. */
+export interface McpServer { command: string; args: string[] }
+
+export type ClaudeRunner = (input: { system: string; prompt: string; schema: object; mcpServers?: Record<string, McpServer> }) => Promise<unknown>
 
 /**
  * Runs `claude --print` with the stored claude.ai sign-in: the environment loses every API key and
- * token, so the call counts against the subscription. No tools, no session kept.
+ * token, so the call counts against the subscription. No built-in tools, no session kept; the MCP
+ * servers of the call, if any, with all their tools. `env` is added to the environment of claude and
+ * of its MCP servers.
  */
-export function claudeRunner(options: { model: string; directory: string; timeoutMs: number; command?: string }): ClaudeRunner {
-  return ({ system, prompt, schema }) => new Promise((resolve, reject) => {
+export function claudeRunner(options: { model: string; directory: string; timeoutMs: number; command?: string; env?: Record<string, string> }): ClaudeRunner {
+  return ({ system, prompt, schema, mcpServers }) => new Promise((resolve, reject) => {
     mkdirSync(options.directory, { recursive: true, mode: 0o700 })
-    const env = { ...process.env }
-    for (const name of ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN']) delete env[name]
+    const env = { ...process.env, ...options.env }
+    for (const name of ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'RAILWAY_TOKEN']) delete env[name]
+    const servers = Object.keys(mcpServers ?? {})
+    const mcp = servers.length > 0
+      ? ['--mcp-config', JSON.stringify({ mcpServers }), '--strict-mcp-config', '--allowedTools', servers.map((name) => `mcp__${name}`).join(',')]
+      : []
     const child = spawn(options.command ?? 'claude', [
-      '--print', '--model', options.model, '--tools', '', '--no-session-persistence', '--output-format', 'json',
+      '--print', '--model', options.model, '--tools', '', ...mcp, '--no-session-persistence', '--output-format', 'json',
       '--system-prompt', system, '--json-schema', JSON.stringify(schema),
     ], { cwd: options.directory, env, stdio: ['pipe', 'pipe', 'pipe'] })
     let out = ''

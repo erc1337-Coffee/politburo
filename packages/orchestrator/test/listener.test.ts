@@ -145,7 +145,7 @@ describe('local listeners', () => {
   })
 
   test('listener actions are offered in a channel with local deployment', () => {
-    const actions = applicableActions({ task: null, pull_request: null, worker: null, railway: null, local: { dockerfile: 'FROM scratch', listeners: [{ name: 'web', subpath: '.', port: 80, running: true, endpoints: [], last_build: null, log_tail: [] }] } })
+    const actions = applicableActions({ task: null, pull_request: null, worker: null, local: { dockerfile: 'FROM scratch', listeners: [{ name: 'web', subpath: '.', port: 80, running: true, endpoints: [], last_build: null, log_tail: [] }] } })
     assert.ok(['listener_start', 'listener_stop', 'listener_reload', 'listener_dockerfile'].every((name) => name in actions))
   })
 })
