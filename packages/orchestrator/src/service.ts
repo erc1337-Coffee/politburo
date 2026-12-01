@@ -20,6 +20,7 @@ import { errorCode, type OperationsEventBody, type OperationsMonitor, type Opera
 import { repositoryName, type GitHubClient, type PullRequest, type PullRequestStatus } from './github.ts'
 import { applicableActions, type ThreadAction, type ThreadAnswer, type ThreadAssistant, type ThreadFacts } from './thread-assistant.ts'
 import { ATTENTION_LABEL, type RailwayOperations } from './railway-operations.ts'
+import { PLAN_COMMAND_LABEL, PLAN_DOCUMENT_LABEL, PLAN_LABEL, PLAN_OF_LABEL, type PlanContext, type Planner } from './planner.ts'
 import type { ListenerAction, ListenerOperations } from './listener-operations.ts'
 import { launch, launchKey, recover, type Binding, type Journal, type Provider } from './launch.ts'
 import { workerPrompt } from './launcher.ts'
@@ -60,6 +61,8 @@ export interface OrchestratorDependencies {
   decider?: FinalDecider | null
   /** Answers people's messages in task threads; without it, the orchestrator does not read them. */
   assistant?: ThreadAssistant | null
+  /** Plans with people in the threads of plan tasks; without it, plan tasks wait. */
+  planner?: Planner | null
   /** The channels' Railway services; without it, Railway facts and actions are absent. */
   railway?: RailwayOperations | null
   /** The channels' local listeners; without it, listener facts and actions are absent. */
@@ -120,6 +123,8 @@ export class Orchestrator {
   readonly #instructions = new Map<string, { taskId: string; text: string }>()
   /** People's thread messages wait here for the orchestrator model, one at a time, apart from the ticks. */
   #threadChain: Promise<void> = Promise.resolve()
+  readonly #planChains = new Map<string, Promise<void>>()
+  readonly #planStarted = new Set<string>()
   #chain: Promise<void> = Promise.resolve()
   #wakeQueued = false
   #timer: NodeJS.Timeout | undefined
@@ -134,7 +139,7 @@ export class Orchestrator {
     const log = (entry: Record<string, unknown>): void => {
       process.stdout.write(`${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`)
     }
-    this.#d = { policy: fixedRulesPolicy, now: Date.now, log, workerFiles: () => workerFiles(), usage: null, monitor: null, decider: null, assistant: null, resume: null, railway: null, listeners: null, ...dependencies }
+    this.#d = { policy: fixedRulesPolicy, now: Date.now, log, workerFiles: () => workerFiles(), usage: null, monitor: null, decider: null, assistant: null, planner: null, resume: null, railway: null, listeners: null, ...dependencies }
   }
 
   /** Recovers live attempts, then follows board events and starts the sweep. */
@@ -338,7 +343,7 @@ export class Orchestrator {
    * and in the chat of a channel with Railway services.
    */
   #onBoardEvent(event: BoardEventView): void {
-    if (!this.#d.assistant || event.type !== 'message.posted') return
+    if ((!this.#d.assistant && !this.#d.planner) || event.type !== 'message.posted') return
     const message = event.message
     if (!message) return
     const root = message.re ?? message.id
@@ -354,6 +359,12 @@ export class Orchestrator {
   async #assist(taskId: string, message: MessageView): Promise<void> {
     const thread = await this.#d.board.thread(taskId)
     const root = thread.message
+    if (root.task && root.labels[PLAN_LABEL]) {
+      if (message.id === root.id) this.#startPlan(root)
+      else if (this.#d.planner) this.#queuePlan(taskId, () => this.#planMessage(root, message, thread.replies))
+      return
+    }
+    if (!this.#d.assistant) return
     // A new task's own text is its brief, not a message to answer.
     if (message.id === root.id && root.task) return
     const railway = await this.#railwayFacts(root.channel)
@@ -408,6 +419,148 @@ export class Orchestrator {
     }
     const by = name(message.by, message.author)
     await this.#serial(() => this.#actOnThreadAnswer(taskId, root.channel, root.task ? taskId : null, answer, pull, message.id, by))
+  }
+
+  // --- plan tasks ---------------------------------------------------------------
+
+  /** One plan task's messages go to the model in order; other threads do not wait for them. */
+  #queuePlan(taskId: string, work: () => Promise<void>): void {
+    const next = (this.#planChains.get(taskId) ?? Promise.resolve())
+      .then(work)
+      .catch((error: unknown) => this.#d.log({ event: 'plan_message_failed', task: taskId, message: error instanceof Error ? error.message : String(error) }))
+    this.#planChains.set(taskId, next)
+    void next.then(() => { if (this.#planChains.get(taskId) === next) this.#planChains.delete(taskId) })
+  }
+
+  /** A plan task's first round, once per run of the orchestrator, when its thread holds no plan yet. */
+  #startPlan(root: MessageView): void {
+    if (!this.#d.planner || this.#planStarted.has(root.id)) return
+    this.#planStarted.add(root.id)
+    this.#queuePlan(root.id, async () => {
+      const { message, replies } = await this.#d.board.thread(root.id)
+      if (replies.some((reply) => reply.labels[PLAN_DOCUMENT_LABEL] && reply.by.actor === this.#actor)) return
+      await this.#planMessage(message, message, replies)
+    })
+  }
+
+  async #planContext(root: MessageView): Promise<PlanContext> {
+    const page = await this.#d.board.channels({ prefix: root.channel, limit: 100 })
+    const settings = page.channels.find((channel) => channel.path === root.channel)?.settings ?? null
+    return {
+      task: root.id, channel: root.channel,
+      repository: settings?.repository ? repositoryName(settings.repository) : localRepository(root.channel),
+      railway: await this.#railwayFacts(root.channel),
+    }
+  }
+
+  async #planMessage(root: MessageView, message: MessageView, replies: MessageView[]): Promise<void> {
+    const name = (view: MessageView) => (view.by.actor === this.#actor ? 'orchestrator' : view.author?.name ?? view.by.actor)
+    const brief = { by: name(root), text: workerText(root.text, 16_000) }
+    if (message.labels[PLAN_COMMAND_LABEL] === 'execute') return this.#executePlan(root, brief)
+    if (root.labels[PLAN_LABEL] !== 'planning') return
+    const context = await this.#planContext(root)
+    let round
+    try {
+      round = await this.#d.planner!.round(context, brief, message.id === root.id ? null : { by: name(message), text: workerText(message.text, 16_000) })
+    } catch (error) {
+      this.#d.log({ event: 'plan_round_failed', task: root.id, message: (error as Error).message })
+      await this.#reply(root.id, `Orchestrator: the orchestrator model did not answer (${(error as Error).message.slice(0, 200)}).`)
+      return
+    }
+    if (round.reply) await this.#d.board.reply(root.id, workerText(round.reply, 8_000))
+    // The orchestrator keeps the current plan in one message, made the first time.
+    const document = replies.find((reply) => reply.labels[PLAN_DOCUMENT_LABEL] && reply.by.actor === this.#actor)
+    if (round.plan) {
+      if (document) await this.#d.board.edit(document.id, round.plan)
+      else await this.#d.board.reply(root.id, { text: round.plan, labels: { [PLAN_DOCUMENT_LABEL]: 'current' } })
+    }
+    this.#emit({ kind: 'board', action: 'reply', task: root.id })
+    this.#d.log({ event: 'plan_round', task: root.id })
+  }
+
+  /**
+   * Executes a plan: the model splits it into tasks; the orchestrator makes the private GitHub
+   * repository and the Railway project the plan asks for, links them to the channel, creates the
+   * tasks with their dependencies, and completes the plan task.
+   */
+  async #executePlan(root: MessageView, brief: { by: string; text: string }): Promise<void> {
+    if (root.labels[PLAN_LABEL] !== 'planning') return this.#reply(root.id, 'Orchestrator: this plan is executed already.')
+    const fail = (step: string, error: unknown) => {
+      this.#d.log({ event: 'plan_execute_failed', task: root.id, step, message: (error as Error).message })
+      return this.#reply(root.id, `Orchestrator: the plan is not executed: ${step} failed (${(error as Error).message.slice(0, 300)}).`)
+    }
+    const context = await this.#planContext(root)
+    let execution
+    try {
+      execution = await this.#d.planner!.execute(context, brief)
+    } catch (error) {
+      return fail('splitting the plan into tasks', error)
+    }
+    const done: string[] = []
+    const channelSettings = async () => {
+      const page = await this.#d.board.channels({ prefix: root.channel, limit: 100 })
+      return page.channels.find((channel) => channel.path === root.channel)?.settings ?? { repository: null, routes: [] }
+    }
+    if (execution.repository) {
+      try {
+        const settings = await channelSettings()
+        if (!settings.repository) {
+          const url = await this.#d.github.createPrivateRepository(execution.repository)
+          await this.#d.board.configureChannel(root.channel, { ...settings, repository: url } as never)
+          done.push(`Private repository ${url} is created and linked to #${root.channel}.`)
+        }
+      } catch (error) {
+        return fail('creating the repository', error)
+      }
+    }
+    if (execution.railway && this.#d.railway?.available) {
+      try {
+        const settings = await channelSettings() as { railway?: unknown; local?: unknown }
+        if (!settings.railway && !settings.local) {
+          const project = await this.#d.railway.createProject({ name: execution.railway.project }, 'orchestrator')
+          if (!project.production) throw new Error(`the project ${project.name} has no production environment`)
+          await this.#d.board.configureChannel(root.channel, {
+            ...settings, railway: { projectId: project.id, projectName: project.name, environmentId: project.production.id, services: [] },
+          } as never)
+          const services: string[] = []
+          for (const name of execution.railway.services) {
+            const service = await this.#d.railway.createService(root.channel, { name }, 'orchestrator')
+            const current = await channelSettings() as { railway: { services: Array<{ id: string; name: string }> } }
+            await this.#d.board.configureChannel(root.channel, {
+              ...current, railway: { ...current.railway, services: [...current.railway.services, { id: service.id, name: service.name }] },
+            } as never)
+            services.push(service.name)
+          }
+          done.push(`Railway project ${project.name} is created and linked${services.length ? `, with ${services.join(', ')}` : ''}.`)
+        }
+      } catch (error) {
+        return fail('creating the Railway project', error)
+      }
+    }
+    let created: MessageView[]
+    try {
+      created = await this.#d.board.tasks.createMany(root.channel, execution.tasks.map((task) => ({
+        key: task.key, text: workerText(`${task.title}\n\n${task.brief}`, 8_000), labels: { [PLAN_OF_LABEL]: root.id },
+        needs: task.needs.map((key) => ({ key })),
+      })))
+    } catch (error) {
+      return fail('creating the tasks', error)
+    }
+    const idOf = new Map(execution.tasks.map((task, i) => [task.key, created[i]!.id]))
+    const lines = execution.tasks.map((task) => `#${idOf.get(task.key)} ${task.title}${task.needs.length ? ` (after ${task.needs.map((key) => `#${idOf.get(key)}`).join(', ')})` : ''}`)
+    await this.#d.board.label(root.id, { set: { [PLAN_LABEL]: 'executed' } })
+      .catch((error: Error) => this.#d.log({ event: 'plan_label_failed', task: root.id, message: error.message }))
+    try {
+      const claim = await this.#d.board.tasks.claim(root.id, { lease: 60 })
+      await claim.complete(`Plan executed: ${lines.length} tasks, ${created.map((task) => `#${task.id}`).join(', ')}.`)
+    } catch (error) {
+      this.#d.log({ event: 'plan_complete_failed', task: root.id, message: (error as Error).message })
+    }
+    await this.#d.board.reply(root.id, [execution.reply, ...done, lines.join('\n')].filter(Boolean).join('\n\n'))
+      .catch((error: Error) => this.#d.log({ event: 'board_reply_failed', task: root.id, message: error.message }))
+    this.#emit({ kind: 'board', action: 'complete', task: root.id, channel: root.channel })
+    this.#d.log({ event: 'plan_executed', task: root.id, tasks: created.map((task) => task.id) })
+    this.wake('request')
   }
 
   /** The local deployment facts of a channel, or null. */
@@ -691,11 +844,12 @@ export class Orchestrator {
   async #admit(now: number, pauseEpoch: number): Promise<void> {
     const { admission } = this.#d.config
     let live = this.#d.state.live()
-    if (live.length >= admission.liveAttempts) return
     const page = await this.#d.board.tasks.list({ state: 'ready' })
+    for (const summary of page.tasks) if (summary.message.labels[PLAN_LABEL] === 'planning') this.#startPlan(summary.message)
+    if (live.length >= admission.liveAttempts) return
     const candidates = page.tasks
       .map((summary) => summary.message)
-      .filter((message) => !live.some((attempt) => attempt.taskId === message.id) && !message.labels[ATTENTION_LABEL])
+      .filter((message) => !live.some((attempt) => attempt.taskId === message.id) && !message.labels[ATTENTION_LABEL] && !message.labels[PLAN_LABEL])
       .sort((a, b) => (PRIORITY[a.task?.priority ?? 'normal']! - PRIORITY[b.task?.priority ?? 'normal']!) || Number(a.id) - Number(b.id))
     for (const message of candidates) {
       if (live.length >= admission.liveAttempts) return

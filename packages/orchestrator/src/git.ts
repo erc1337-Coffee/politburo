@@ -171,6 +171,20 @@ export class GitRepositories {
   }
 
   /**
+   * A working copy of the repository at `directory`, at its default branch: cloned when new,
+   * otherwise brought up to date as far as a fast-forward goes. Nothing is pushed from it.
+   */
+  async workingCopy(repository: string, directory: string): Promise<void> {
+    const source = await this.#source(repository)
+    if (!existsSync(join(directory, '.git'))) {
+      rmSync(directory, { recursive: true, force: true })
+      await this.#git(['clone', '--quiet', source, directory])
+      return
+    }
+    await this.#git(['pull', '--quiet', '--ff-only'], directory).catch(() => {})
+  }
+
+  /**
    * Creates the directory a worker session starts from: a clone of the repository at `baseCommit`
    * without a remote, plus `files` committed on a local launch branch. The session receives it as
    * an upload, so it needs no GitHub access.
