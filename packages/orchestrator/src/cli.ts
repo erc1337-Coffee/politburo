@@ -14,9 +14,10 @@ import { GitHubClient } from './github.ts'
 import { openJournal } from './launch.ts'
 import { cloudProvider, resumeProvider } from './launcher.ts'
 import { RelayClient } from './relay-client.ts'
-import { readModelRoutes, type ModelRoute } from './model-routes.ts'
+import { readAdviser, readModelRoutes, type ModelRoute } from './model-routes.ts'
+import { Planner } from './planner.ts'
 import { Orchestrator } from './service.ts'
-import { ThreadAssistant } from './thread-assistant.ts'
+import { RAILWAY_MCP, ThreadAssistant } from './thread-assistant.ts'
 import { RailwayClient } from './railway.ts'
 import { RailwayOperations } from './railway-operations.ts'
 import { ListenerOperations, SupervisorClient } from './listener-operations.ts'
@@ -27,6 +28,9 @@ const usage = [
   '       politburo-orchestrator idle --reason TEXT [--port N]',
   '       politburo-orchestrator routes [--party FILE]',
 ].join('\n')
+
+/** A plan answer may read the code, run commands and call the advisor: it gets longer than a thread answer. */
+const PLAN_TIMEOUT_MS = 20 * 60_000
 
 function partyRoutes(config: OrchestratorConfig): ModelRoute[] {
   return readModelRoutes(config.partyFile)
@@ -98,6 +102,13 @@ async function serve(config: OrchestratorConfig): Promise<number> {
     provider: (prompt, directory) => cloudProvider(config.worker.launcher, prompt, directory),
     resume: (session, prompt, directory) => resumeProvider(config.worker.launcher, session, prompt, directory),
     assistant: threadModel ? new ThreadAssistant(threadModel) : null,
+    planner: threadModel
+      ? new Planner({
+        claude: threadModel, directory: join(config.stateDirectory, 'plans'), adviser: () => readAdviser(config.partyFile),
+        workingCopy: (repository, directory) => git.workingCopy(repository, directory), railway: railwayToken ? RAILWAY_MCP : null,
+        timeoutMs: PLAN_TIMEOUT_MS,
+      })
+      : null,
     usage: usageLedger,
     decider: new FinalDecider({
       kev: config.decision.kevUrl ? new KevClient({ url: config.decision.kevUrl, timeoutMs: config.decision.kevTimeoutSeconds * 1000 }) : null,

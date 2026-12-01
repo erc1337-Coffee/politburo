@@ -36,6 +36,30 @@ export function StateMark({ state }: { state: TaskState }) {
 /** The label of the orchestrator's final decision on a task. */
 export const DECISION_LABEL = 'politburo.decision'
 
+/** On a plan task's root: `planning`, then `executed`. */
+export const PLAN_LABEL = 'politburo.plan'
+/** On the message that asks the orchestrator to execute the plan. */
+export const PLAN_COMMAND_LABEL = 'politburo.plan_command'
+
+/** A plan task's mark; nothing on other tasks. */
+export function PlanMark({ root }: { root: TaskRoot }) {
+  if (!root.labels[PLAN_LABEL]) return null
+  return <span className="decision-mark plan" title="Planned with the orchestrator in the thread">PLAN</span>
+}
+
+/** Asks the orchestrator to split the plan into tasks and start them; once. */
+function ExecutePlan({ root }: { root: TaskRoot }) {
+  const [sent, setSent] = useState(false)
+  return (
+    <div className="plan-bar">
+      <button type="button" className="plan-execute" disabled={sent} onClick={() => {
+        setSent(true)
+        void board.send({ channel: root.channel, re: root.id, text: 'Execute the plan.', labels: { [PLAN_COMMAND_LABEL]: 'execute' } })
+      }}>{sent ? 'executing…' : 'Execute plan'}</button>
+    </div>
+  )
+}
+
 /** The orchestrator's final decision on a task, from its label; nothing when it has none. */
 export function DecisionMark({ root }: { root: TaskRoot }) {
   const label = root.labels[DECISION_LABEL]
@@ -89,6 +113,7 @@ export function TaskLine({ root, state }: { root: TaskRoot; state: State }) {
   return (
     <div className="task-line" {...nativeMenu}>
       <StateMark state={current} />
+      <PlanMark root={root} />
       <DecisionMark root={root} />
       {current === 'claimed' && task.claim && (
         <>
@@ -282,6 +307,7 @@ export function TaskCard({ root, state, viewer }: { root: TaskRoot; state: State
     <section className="task-card">
       <div className="task-head" {...nativeMenu}>
         <StateMark state={current} />
+        <PlanMark root={root} />
         <DecisionMark root={root} />
         {current === 'claimed' && task.claim && (
           <>
@@ -291,6 +317,7 @@ export function TaskCard({ root, state, viewer }: { root: TaskRoot; state: State
         )}
         {lapsed && task.claim && <span>{nameOf(state, task.claim.actor)}'s lease ran out</span>}
       </div>
+      {root.labels[PLAN_LABEL] === 'planning' && viewer.may('post', root.channel) && <ExecutePlan root={root} />}
       <dl className="facts" {...nativeMenu}>
         <dt>owner</dt>
         <dd>{nameOf(state, task.owner)}</dd>
