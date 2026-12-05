@@ -18,8 +18,10 @@ import { isLocalRepository, LOCAL_BRANCH, localRepository, type GitRepositories 
 import type { UsageLedger } from './usage-ledger.ts'
 import { errorCode, type OperationsEventBody, type OperationsMonitor, type OperationsSnapshot, type WakeSource } from './operations.ts'
 import { repositoryName, type GitHubClient, type PullRequest, type PullRequestStatus } from './github.ts'
+import { attachReferences, describeOutcomes, findReferences, keepReferences, readReferences, type ReferenceRead } from './github-references.ts'
 import { applicableActions, type ThreadAction, type ThreadAnswer, type ThreadAssistant, type ThreadFacts } from './thread-assistant.ts'
 import { ATTENTION_LABEL, type RailwayOperations } from './railway-operations.ts'
+import { PLAN_COMMAND_LABEL, PLAN_DOCUMENT_LABEL, PLAN_LABEL, PLAN_OF_LABEL, type PlanContext, type Planner } from './planner.ts'
 import type { ListenerAction, ListenerOperations } from './listener-operations.ts'
 import { launch, launchKey, recover, type Binding, type Journal, type Provider } from './launch.ts'
 import { workerPrompt } from './launcher.ts'
@@ -60,6 +62,8 @@ export interface OrchestratorDependencies {
   decider?: FinalDecider | null
   /** Answers people's messages in task threads; without it, the orchestrator does not read them. */
   assistant?: ThreadAssistant | null
+  /** Plans with people in the threads of plan tasks; without it, plan tasks wait. */
+  planner?: Planner | null
   /** The channels' Railway services; without it, Railway facts and actions are absent. */
   railway?: RailwayOperations | null
   /** The channels' local listeners; without it, listener facts and actions are absent. */
@@ -88,6 +92,9 @@ const MAX_BUNDLE_PARTS = 64
 const PRIORITY: Record<string, number> = { urgent: 0, high: 1, normal: 2, low: 3, lowest: 4 }
 
 const sha256 = (text: string) => createHash('sha256').update(text).digest('hex')
+/** The relay takes 64 KiB per message; a command stays under 60 KiB, counted in bytes. */
+const COMMAND_BYTES = 60 * 1024
+const fitsCommand = (command: unknown) => Buffer.byteLength(JSON.stringify(command), 'utf8') <= COMMAND_BYTES
 /** Worker text is untrusted: no mentions, no control characters, bounded. */
 const workerText = (text: string, max = 3_000) =>
   text.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '').replace(/@/g, '@\u200b').slice(0, max)
@@ -120,6 +127,8 @@ export class Orchestrator {
   readonly #instructions = new Map<string, { taskId: string; text: string }>()
   /** People's thread messages wait here for the orchestrator model, one at a time, apart from the ticks. */
   #threadChain: Promise<void> = Promise.resolve()
+  readonly #planChains = new Map<string, Promise<void>>()
+  readonly #planStarted = new Set<string>()
   #chain: Promise<void> = Promise.resolve()
   #wakeQueued = false
   #timer: NodeJS.Timeout | undefined
@@ -134,7 +143,7 @@ export class Orchestrator {
     const log = (entry: Record<string, unknown>): void => {
       process.stdout.write(`${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`)
     }
-    this.#d = { policy: fixedRulesPolicy, now: Date.now, log, workerFiles: () => workerFiles(), usage: null, monitor: null, decider: null, assistant: null, resume: null, railway: null, listeners: null, ...dependencies }
+    this.#d = { policy: fixedRulesPolicy, now: Date.now, log, workerFiles: () => workerFiles(), usage: null, monitor: null, decider: null, assistant: null, planner: null, resume: null, railway: null, listeners: null, ...dependencies }
   }
 
   /** Recovers live attempts, then follows board events and starts the sweep. */
@@ -338,7 +347,7 @@ export class Orchestrator {
    * and in the chat of a channel with Railway services.
    */
   #onBoardEvent(event: BoardEventView): void {
-    if (!this.#d.assistant || event.type !== 'message.posted') return
+    if ((!this.#d.assistant && !this.#d.planner) || event.type !== 'message.posted') return
     const message = event.message
     if (!message) return
     const root = message.re ?? message.id
@@ -354,6 +363,12 @@ export class Orchestrator {
   async #assist(taskId: string, message: MessageView): Promise<void> {
     const thread = await this.#d.board.thread(taskId)
     const root = thread.message
+    if (root.task && root.labels[PLAN_LABEL]) {
+      if (message.id === root.id) this.#startPlan(root)
+      else if (this.#d.planner) this.#queuePlan(taskId, () => this.#planMessage(root, message, thread.replies))
+      return
+    }
+    if (!this.#d.assistant) return
     // A new task's own text is its brief, not a message to answer.
     if (message.id === root.id && root.task) return
     const railway = await this.#railwayFacts(root.channel)
@@ -407,7 +422,149 @@ export class Orchestrator {
       return
     }
     const by = name(message.by, message.author)
-    await this.#serial(() => this.#actOnThreadAnswer(taskId, root.channel, root.task ? taskId : null, answer, pull, message.id, by))
+    await this.#serial(() => this.#actOnThreadAnswer(taskId, root.channel, root.task ? taskId : null, answer, pull, message.id, by, message.text))
+  }
+
+  // --- plan tasks ---------------------------------------------------------------
+
+  /** One plan task's messages go to the model in order; other threads do not wait for them. */
+  #queuePlan(taskId: string, work: () => Promise<void>): void {
+    const next = (this.#planChains.get(taskId) ?? Promise.resolve())
+      .then(work)
+      .catch((error: unknown) => this.#d.log({ event: 'plan_message_failed', task: taskId, message: error instanceof Error ? error.message : String(error) }))
+    this.#planChains.set(taskId, next)
+    void next.then(() => { if (this.#planChains.get(taskId) === next) this.#planChains.delete(taskId) })
+  }
+
+  /** A plan task's first round, once per run of the orchestrator, when its thread holds no plan yet. */
+  #startPlan(root: MessageView): void {
+    if (!this.#d.planner || this.#planStarted.has(root.id)) return
+    this.#planStarted.add(root.id)
+    this.#queuePlan(root.id, async () => {
+      const { message, replies } = await this.#d.board.thread(root.id)
+      if (replies.some((reply) => reply.labels[PLAN_DOCUMENT_LABEL] && reply.by.actor === this.#actor)) return
+      await this.#planMessage(message, message, replies)
+    })
+  }
+
+  async #planContext(root: MessageView): Promise<PlanContext> {
+    const page = await this.#d.board.channels({ prefix: root.channel, limit: 100 })
+    const settings = page.channels.find((channel) => channel.path === root.channel)?.settings ?? null
+    return {
+      task: root.id, channel: root.channel,
+      repository: settings?.repository ? repositoryName(settings.repository) : localRepository(root.channel),
+      railway: await this.#railwayFacts(root.channel),
+    }
+  }
+
+  async #planMessage(root: MessageView, message: MessageView, replies: MessageView[]): Promise<void> {
+    const name = (view: MessageView) => (view.by.actor === this.#actor ? 'orchestrator' : view.author?.name ?? view.by.actor)
+    const brief = { by: name(root), text: workerText(root.text, 16_000) }
+    if (message.labels[PLAN_COMMAND_LABEL] === 'execute') return this.#executePlan(root, brief)
+    if (root.labels[PLAN_LABEL] !== 'planning') return
+    const context = await this.#planContext(root)
+    let round
+    try {
+      round = await this.#d.planner!.round(context, brief, message.id === root.id ? null : { by: name(message), text: workerText(message.text, 16_000) })
+    } catch (error) {
+      this.#d.log({ event: 'plan_round_failed', task: root.id, message: (error as Error).message })
+      await this.#reply(root.id, `Orchestrator: the orchestrator model did not answer (${(error as Error).message.slice(0, 200)}).`)
+      return
+    }
+    if (round.reply) await this.#d.board.reply(root.id, workerText(round.reply, 8_000))
+    // The orchestrator keeps the current plan in one message, made the first time.
+    const document = replies.find((reply) => reply.labels[PLAN_DOCUMENT_LABEL] && reply.by.actor === this.#actor)
+    if (round.plan) {
+      if (document) await this.#d.board.edit(document.id, round.plan)
+      else await this.#d.board.reply(root.id, { text: round.plan, labels: { [PLAN_DOCUMENT_LABEL]: 'current' } })
+    }
+    this.#emit({ kind: 'board', action: 'reply', task: root.id })
+    this.#d.log({ event: 'plan_round', task: root.id })
+  }
+
+  /**
+   * Executes a plan: the model splits it into tasks; the orchestrator makes the private GitHub
+   * repository and the Railway project the plan asks for, links them to the channel, creates the
+   * tasks with their dependencies, and completes the plan task.
+   */
+  async #executePlan(root: MessageView, brief: { by: string; text: string }): Promise<void> {
+    if (root.labels[PLAN_LABEL] !== 'planning') return this.#reply(root.id, 'Orchestrator: this plan is executed already.')
+    const fail = (step: string, error: unknown) => {
+      this.#d.log({ event: 'plan_execute_failed', task: root.id, step, message: (error as Error).message })
+      return this.#reply(root.id, `Orchestrator: the plan is not executed: ${step} failed (${(error as Error).message.slice(0, 300)}).`)
+    }
+    const context = await this.#planContext(root)
+    let execution
+    try {
+      execution = await this.#d.planner!.execute(context, brief)
+    } catch (error) {
+      return fail('splitting the plan into tasks', error)
+    }
+    const done: string[] = []
+    const channelSettings = async () => {
+      const page = await this.#d.board.channels({ prefix: root.channel, limit: 100 })
+      return page.channels.find((channel) => channel.path === root.channel)?.settings ?? { repository: null, routes: [] }
+    }
+    if (execution.repository) {
+      try {
+        const settings = await channelSettings()
+        if (!settings.repository) {
+          const url = await this.#d.github.createPrivateRepository(execution.repository)
+          await this.#d.board.configureChannel(root.channel, { ...settings, repository: url } as never)
+          done.push(`Private repository ${url} is created and linked to #${root.channel}.`)
+        }
+      } catch (error) {
+        return fail('creating the repository', error)
+      }
+    }
+    if (execution.railway && this.#d.railway?.available) {
+      try {
+        const settings = await channelSettings() as { railway?: unknown; local?: unknown }
+        if (!settings.railway && !settings.local) {
+          const project = await this.#d.railway.createProject({ name: execution.railway.project }, 'orchestrator')
+          if (!project.production) throw new Error(`the project ${project.name} has no production environment`)
+          await this.#d.board.configureChannel(root.channel, {
+            ...settings, railway: { projectId: project.id, projectName: project.name, environmentId: project.production.id, services: [] },
+          } as never)
+          const services: string[] = []
+          for (const name of execution.railway.services) {
+            const service = await this.#d.railway.createService(root.channel, { name }, 'orchestrator')
+            const current = await channelSettings() as { railway: { services: Array<{ id: string; name: string }> } }
+            await this.#d.board.configureChannel(root.channel, {
+              ...current, railway: { ...current.railway, services: [...current.railway.services, { id: service.id, name: service.name }] },
+            } as never)
+            services.push(service.name)
+          }
+          done.push(`Railway project ${project.name} is created and linked${services.length ? `, with ${services.join(', ')}` : ''}.`)
+        }
+      } catch (error) {
+        return fail('creating the Railway project', error)
+      }
+    }
+    let created: MessageView[]
+    try {
+      created = await this.#d.board.tasks.createMany(root.channel, execution.tasks.map((task) => ({
+        key: task.key, text: workerText(`${task.title}\n\n${task.brief}`, 8_000), labels: { [PLAN_OF_LABEL]: root.id },
+        needs: task.needs.map((key) => ({ key })),
+      })))
+    } catch (error) {
+      return fail('creating the tasks', error)
+    }
+    const idOf = new Map(execution.tasks.map((task, i) => [task.key, created[i]!.id]))
+    const lines = execution.tasks.map((task) => `#${idOf.get(task.key)} ${task.title}${task.needs.length ? ` (after ${task.needs.map((key) => `#${idOf.get(key)}`).join(', ')})` : ''}`)
+    await this.#d.board.label(root.id, { set: { [PLAN_LABEL]: 'executed' } })
+      .catch((error: Error) => this.#d.log({ event: 'plan_label_failed', task: root.id, message: error.message }))
+    try {
+      const claim = await this.#d.board.tasks.claim(root.id, { lease: 60 })
+      await claim.complete(`Plan executed: ${lines.length} tasks, ${created.map((task) => `#${task.id}`).join(', ')}.`)
+    } catch (error) {
+      this.#d.log({ event: 'plan_complete_failed', task: root.id, message: (error as Error).message })
+    }
+    await this.#d.board.reply(root.id, [execution.reply, ...done, lines.join('\n')].filter(Boolean).join('\n\n'))
+      .catch((error: Error) => this.#d.log({ event: 'board_reply_failed', task: root.id, message: error.message }))
+    this.#emit({ kind: 'board', action: 'complete', task: root.id, channel: root.channel })
+    this.#d.log({ event: 'plan_executed', task: root.id, tasks: created.map((task) => task.id) })
+    this.wake('request')
   }
 
   /** The local deployment facts of a channel, or null. */
@@ -448,17 +605,18 @@ export class Orchestrator {
   }
 
   /** Does what the orchestrator model chose, then posts its reply in the thread with the outcome of each action. */
-  async #actOnThreadAnswer(rootId: string, channel: string, taskId: string | null, answer: ThreadAnswer, pull: PullRequest | null, messageId: string, by: string): Promise<void> {
+  async #actOnThreadAnswer(rootId: string, channel: string, taskId: string | null, answer: ThreadAnswer, pull: PullRequest | null, messageId: string, by: string, personText = ''): Promise<void> {
     const outcomes: string[] = []
     const latest = taskId ? this.#d.state.forTask(taskId).at(-1) ?? null : null
     for (const action of answer.actions) outcomes.push(await this.#threadAction(channel, taskId, action, pull, latest, by))
     let work: 'worker' | 'followup' | null = null
     if (answer.work && taskId) {
-      const outcome = await this.#threadWork(taskId, answer.work.text, answer.work.mode, messageId)
+      // The model rewrites the request; the GitHub references of the person's own message go with it.
+      const outcome = await this.#threadWork(taskId, keepReferences(answer.work.text, personText), answer.work.mode, messageId)
       work = outcome.work
       outcomes.push(outcome.text)
     } else if (answer.work) {
-      outcomes.push(await this.#createChannelTask(channel, answer.work.text))
+      outcomes.push(await this.#createChannelTask(channel, keepReferences(answer.work.text, personText)))
     }
     const taskIdForEvents = taskId ?? rootId
     const text = [answer.reply ? workerText(answer.reply, 4_000) : '', ...outcomes].filter(Boolean).join('\n\n')
@@ -565,10 +723,16 @@ export class Orchestrator {
   async #threadWork(taskId: string, text: string, mode: 'steer' | 'follow_up', messageId: string): Promise<{ work: 'worker' | 'followup'; text: string }> {
     const live = this.#d.state.live().find((attempt) => attempt.taskId === taskId)
     if (live && ['claimed', 'launching', 'awaiting_contact', 'running', 'waiting_answer'].includes(live.state)) {
-      const command = envelope('instruct', live.taskId, live.channel, { round: live.round, text, mode }, this.#d.now())
+      const now = this.#d.now()
+      const attached = attachReferences(text, await this.#readReferences(text), {
+        maxCharacters: 32_000, at: new Date(now),
+        fits: (full) => fitsCommand(envelope('instruct', live.taskId, live.channel, { round: live.round, text: full, mode }, now)),
+      })
+      const command = envelope('instruct', live.taskId, live.channel, { round: live.round, text: attached.text, mode }, now)
       this.#instructions.set(command.id, { taskId, text })
       await this.#send(live, command)
-      return { work: 'worker', text: mode === 'steer' ? 'Sent to the worker, for the work it does now.' : 'Sent to the worker, for after its current work.' }
+      const sent = mode === 'steer' ? 'Sent to the worker, for the work it does now.' : 'Sent to the worker, for after its current work.'
+      return { work: 'worker', text: [sent, describeOutcomes(attached.outcomes)].filter(Boolean).join(' ') }
     }
     this.#d.state.addFollowup({ id: `thread-${messageId}`, taskId, text, createdAt: this.#d.now() })
     if (live) return { work: 'followup', text: 'The worker is finishing its round; the request goes to a new attempt after it.' }
@@ -691,11 +855,12 @@ export class Orchestrator {
   async #admit(now: number, pauseEpoch: number): Promise<void> {
     const { admission } = this.#d.config
     let live = this.#d.state.live()
-    if (live.length >= admission.liveAttempts) return
     const page = await this.#d.board.tasks.list({ state: 'ready' })
+    for (const summary of page.tasks) if (summary.message.labels[PLAN_LABEL] === 'planning') this.#startPlan(summary.message)
+    if (live.length >= admission.liveAttempts) return
     const candidates = page.tasks
       .map((summary) => summary.message)
-      .filter((message) => !live.some((attempt) => attempt.taskId === message.id) && !message.labels[ATTENTION_LABEL])
+      .filter((message) => !live.some((attempt) => attempt.taskId === message.id) && !message.labels[ATTENTION_LABEL] && !message.labels[PLAN_LABEL])
       .sort((a, b) => (PRIORITY[a.task?.priority ?? 'normal']! - PRIORITY[b.task?.priority ?? 'normal']!) || Number(a.id) - Number(b.id))
     for (const message of candidates) {
       if (live.length >= admission.liveAttempts) return
@@ -772,6 +937,13 @@ export class Orchestrator {
       return
     }
     if (!baseCommit) return
+    const plainBrief = followups.length ? followupBrief(message.text, followups.map((request) => request.text)) : message.text
+    const references = await this.#readReferences(plainBrief)
+    // GitHub did not answer: the task waits for the next tick, as for the reads above.
+    if (references.some((read) => 'error' in read && read.transient)) {
+      this.#emit({ kind: 'fault', component: 'github', code: 'reference_read_failed', task: message.id })
+      return
+    }
     let claim: Awaited<ReturnType<Board['tasks']['claim']>>
     try {
       claim = await this.#d.board.tasks.claim(message.id, { lease: config.board.leaseSeconds })
@@ -796,8 +968,7 @@ export class Orchestrator {
     this.#emit({ kind: 'board', action: 'claim', task: attempt.taskId, channel })
     this.#d.log({ event: 'attempt_state', attempt: attempt.attemptId, task: attempt.taskId, channel, state: 'claimed' })
 
-    const brief = followups.length ? followupBrief(message.text, followups.map((request) => request.text)) : message.text
-    const start: StartData = {
+    const startOf = (brief: string): StartData => ({
       task_id: message.id, attempt: attemptNo, round: 1,
       title: brief.split('\n').find((line) => line.trim())?.trim().slice(0, 120) ?? `Task ${message.id}`,
       brief, brief_sha256: sha256(brief),
@@ -808,9 +979,13 @@ export class Orchestrator {
       checks: config.worker.checks.map((check) => ({ name: check.name, command: check.command, timeout_seconds: check.timeoutSeconds })),
       telemetry: { heartbeat_seconds: config.watchdog.heartbeatSeconds, progress_mode: config.worker.progressMode },
       credentials: Object.keys(workerEnvironment(plan.routes)).length > 0,
-    }
-    const startCommand = envelope('start', message.id, channel, start, now)
-    if (JSON.stringify(startCommand).length > 60 * 1024) {
+    })
+    const attached = attachReferences(plainBrief, references, {
+      maxCharacters: 40_000, at: new Date(now), fits: (full) => fitsCommand(envelope('start', message.id, channel, startOf(full), now)),
+    })
+    const brief = attached.text
+    const startCommand = envelope('start', message.id, channel, startOf(brief), now)
+    if (!fitsCommand(startCommand)) {
       await this.#held(attempt).block('The brief is too large for one start command (60 KiB).', { kind: 'needs_input' })
       this.#transition(attempt, { state: 'settled', outcome: 'brief_too_large' })
       return
@@ -848,7 +1023,7 @@ export class Orchestrator {
     }
     if (result.status === 'launched' || result.status === 'adopted' || result.status === 'reattached') {
       this.#transition(attempt, { state: 'awaiting_contact', session: result.session ?? null, launchedAt: this.#d.now() })
-      await this.#reply(message.id, `Orchestrator: attempt ${attemptNo} started${followups.length ? ` for ${followups.length === 1 ? 'the follow-up request' : `${followups.length} follow-up requests`}` : ''}. Session ${result.session}${resumed ? ' (resumed)' : ''}, branch ${branch} in ${plan.repository}, routes ${plan.routes.map((route) => route.label).join(', ')}.`)
+      await this.#reply(message.id, `Orchestrator: attempt ${attemptNo} started${followups.length ? ` for ${followups.length === 1 ? 'the follow-up request' : `${followups.length} follow-up requests`}` : ''}. Session ${result.session}${resumed ? ' (resumed)' : ''}, branch ${branch} in ${plan.repository}, routes ${plan.routes.map((route) => route.label).join(', ')}.${attached.outcomes.size ? ` ${describeOutcomes(attached.outcomes)}` : ''}`)
       this.#subscribe(attempt)
       return
     }
@@ -987,13 +1162,29 @@ export class Orchestrator {
     this.#transition(attempt, { state: 'waiting_answer', questionId: message.data.question_id, questionAt: now })
   }
 
+  /** The GitHub issues and pull requests a text names, read with the orchestrator's token. */
+  async #readReferences(text: string): Promise<ReferenceRead[]> {
+    const references = findReferences(text)
+    if (references.length === 0) return []
+    const reads = await readReferences(this.#d.github, references)
+    for (const read of reads) if ('error' in read) this.#d.log({ event: 'github_reference_unreadable', reference: `${read.reference.repository}#${read.reference.number}`, message: read.error })
+    return reads
+  }
+
   async #checkAnswer(attempt: AttemptRecord): Promise<void> {
     if (!attempt.questionId || attempt.questionAt === null) return
     const thread = await this.#d.board.thread(attempt.taskId)
     const answer = thread.replies.find((reply) =>
       reply.by.actor !== this.#actor && reply.by.principal !== this.#actor && Date.parse(reply.createdAt) > attempt.questionAt!)
     if (!answer) return
-    await this.#send(attempt, envelope('answer', attempt.taskId, attempt.channel, { question_id: attempt.questionId, text: answer.text.slice(0, 8_000) }, this.#d.now()))
+    const now = this.#d.now()
+    const questionId = attempt.questionId
+    const attached = attachReferences(answer.text.slice(0, 8_000), await this.#readReferences(answer.text), {
+      maxCharacters: 8_000, at: new Date(now),
+      fits: (full) => fitsCommand(envelope('answer', attempt.taskId, attempt.channel, { question_id: questionId, text: full }, now)),
+    })
+    await this.#send(attempt, envelope('answer', attempt.taskId, attempt.channel, { question_id: questionId, text: attached.text }, now))
+    if (attached.outcomes.size) await this.#reply(attempt.taskId, `Orchestrator: the answer is sent to the worker. ${describeOutcomes(attached.outcomes)}`)
     this.#transition(attempt, { state: 'running', questionId: null, questionAt: null, lastContactAt: this.#d.now() })
   }
 

@@ -80,6 +80,23 @@ export class GitHubClient {
     return { status: response.status, data }
   }
 
+  /** One read of the REST API; anything but 200 is a `GitHubError` with GitHub's message. */
+  async read<T>(path: string): Promise<T> {
+    const { status, data } = await this.#call<T & { message?: string }>('GET', path)
+    if (status !== 200 || data === null) throw new GitHubError(status, `cannot read ${path}${data?.message ? `: ${data.message}` : ''}`)
+    return data
+  }
+
+  /** A new private repository of the token's account, with a first commit on its default branch; answers its web URL. */
+  async createPrivateRepository(input: { name: string; description: string }): Promise<string> {
+    const { status, data } = await this.#call<{ html_url?: string; private?: boolean; message?: string }>('POST', '/user/repos', {
+      name: input.name, description: input.description.slice(0, 300), private: true, auto_init: true,
+    })
+    if (status !== 201 || !data?.html_url) throw new GitHubError(status, `cannot create the repository ${input.name}${data?.message ? `: ${data.message}` : ''}`)
+    if (data.private !== true) throw new GitHubError(status, `the repository ${input.name} is not private`)
+    return data.html_url
+  }
+
   /** The repository's default branch. */
   async defaultBranch(repository: string): Promise<string> {
     const { status, data } = await this.#call<{ default_branch?: string }>('GET', `/repos/${repository}`)

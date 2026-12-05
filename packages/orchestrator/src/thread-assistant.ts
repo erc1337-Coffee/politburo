@@ -100,6 +100,7 @@ const SYSTEM = [
   '- A request for changes to the code, a rebase, or other work in the repository: put it in work.',
   '  work.text is a precise, self-contained instruction for the worker. work.mode is steer when it changes the work the worker does now, follow_up when it adds work after it.',
   '  In the channel chat, work becomes a new task of the channel: work.text is its brief, first line its title.',
+  '  GitHub issues and pull requests that the message names (a github.com link or owner/repo#12) are read by the orchestrator and given to the worker with the work: keep each one in work.text. The worker has no GitHub access of its own.',
   '- Railway services: read and change them with the railway tools, with the project, environment and service ids of the railway facts. Say in reply what you found and what you changed.',
   '- Local listeners: answer from the local facts. A listener that fails to build or to start from the Dockerfile gets listener_dockerfile with a corrected Dockerfile; code changes are work. A new listener is set up by a person in the channel settings: use needs_attention.',
   '- A message that needs nothing (thanks, a note to someone else): an empty reply, no actions, no work.',
